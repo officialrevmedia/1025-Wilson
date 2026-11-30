@@ -19,8 +19,8 @@
     META_PIXEL_ID: '1601744497840545',
 
     // LinkedIn Insight Tag partner ID. Loads only after the visitor allows Marketing.
-    // Google Ads now runs entirely inside GTM-5XNGHMRT (config + the "Wilson Centre - Registration" conversion,
-    // triggered by the generate_lead dataLayer event). These two values are kept for reference and are not loaded here.
+    // Google Ads config runs inside GTM-5XNGHMRT. The "Wilson Centre - Registration" conversion is sent from the
+    // thank-you block below (the container has no tag for it).
     GOOGLE_ADS_ID: 'AW-18565483346',
     GOOGLE_ADS_CONVERSION: 'AW-18565483346/kXvuCM2jlbUdENKW25RF',
 
@@ -345,6 +345,12 @@
       if (sessionStorage.getItem('wc_lead') === '1') {
         sessionStorage.removeItem('wc_lead');
         track('generate_lead', { form_id: 'activecampaign-12', currency: 'CAD' });
+        // Google Ads "Wilson Centre - Registration". GTM-5XNGHMRT only has a page_view rule for /thankyou (no hyphen),
+        // which never matches /thank-you/, so the conversion is sent here. The Google tag inside that container handles it.
+        if (gtmOn) window.gtag('event', 'conversion', {
+          send_to: SETTINGS.GOOGLE_ADS_CONVERSION, value: 1, currency: 'CAD',
+          transaction_id: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now())
+        });
         if (metaOn) window.fbq('track', 'Lead');
         if (liOn && window.lintrk && SETTINGS.LINKEDIN_CONVERSION_ID) window.lintrk('track', { conversion_id: SETTINGS.LINKEDIN_CONVERSION_ID });
       }
