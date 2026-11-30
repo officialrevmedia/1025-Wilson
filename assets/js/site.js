@@ -8,18 +8,32 @@
     GA_ID: '',
 
     // Google Tag Manager containers (site tag, Google Ads). Load only after the visitor allows Marketing.
-    GTM_IDS: ['GTM-P9QMC7WJ', 'GTM-5XNGHMRT', 'GTM-M8L6H4SV'],
+    GTM_IDS: ['GTM-P9QMC7WJ', 'GTM-5XNGHMRT'],
+    // GA4 (G-PZW8MD6WKR) already runs inside GTM-P9QMC7WJ, so GA_ID stays empty here to avoid double-counting.
+    // Site events reach GA4 through the dataLayer (see track() below).
+
+    // Microsoft Clarity project ID (clarity.microsoft.com > Settings > Overview). Loads only after Marketing is allowed.
+    CLARITY_ID: 'zjvsen3jbd',
 
     // Meta Pixel ID. Loads only after the visitor allows Marketing.
     META_PIXEL_ID: '1601744497840545',
 
     // LinkedIn Insight Tag partner ID. Loads only after the visitor allows Marketing.
-    // Google Ads account and the "Wilson Centre - Registration" conversion. Load only after Marketing is allowed.
+    // Google Ads now runs entirely inside GTM-5XNGHMRT (config + the "Wilson Centre - Registration" conversion,
+    // triggered by the generate_lead dataLayer event). These two values are kept for reference and are not loaded here.
     GOOGLE_ADS_ID: 'AW-18565483346',
     GOOGLE_ADS_CONVERSION: 'AW-18565483346/kXvuCM2jlbUdENKW25RF',
 
     LINKEDIN_PARTNER_ID: '9396482',
     LINKEDIN_CONVERSION_ID: 32036778,   // fires once, on a real form submit
+    // Optional extra LinkedIn conversions: create each in Campaign Manager > Conversions, then paste its ID here.
+    LINKEDIN_EVENT_IDS: { form_start: 0, click_to_call: 0, file_download: 0 },
+    // Meta: site event name -> [method, Meta event name]. Lead is sent separately on the thank-you page.
+    META_EVENTS: {
+      click_to_call: ['track', 'Contact'], click_email: ['track', 'Contact'],
+      form_start: ['trackCustom', 'FormStart'], cta_click: ['trackCustom', 'RegisterCTAClick'],
+      file_download: ['trackCustom', 'BrochureDownload']
+    },
 
     // Registrations are emailed to the sales inbox through FormSubmit (formsubmit.co).
     // The FIRST submission sends an "Activate Form" email to this inbox. Click it once and every
@@ -30,15 +44,16 @@
     SALES_EMAIL: 'sales@elitedevelopments.com',
     SALES_PHONE: '1.844.484.4184',
     THANK_YOU: '/thank-you/',
-    CONSENT_VERSION: 'wc-2026-10',
+    CONSENT_VERSION: 'wc-2026-11',
     COOKIE_DAYS: 90
   };
 
   var doc = document;
 
   /* ---------- privacy choices ----------
-     Analytics (Google Analytics 4) and Marketing (ActiveCampaign site tracking) stay OFF until the
-     visitor chooses. Nothing loads, and no cookie is set by either service, before that.
+     Light opt-out (owner decision, Nov 2026): Analytics and Marketing are ON by default for a visitor with no
+     choice, shown as a small first-visit bar (Decline / OK). Exceptions that stay OFF: Global Privacy Control,
+     Do Not Track, a saved Decline, and French-language browsers (those stay off until the visitor clicks OK).
      The choice is stored in this browser and can be changed any time from "Cookie settings" in the footer. */
   var CONSENT_KEY = 'wc_consent_v2';
   var AC_ACCOUNT = '802575841';
@@ -50,24 +65,47 @@
       return v && typeof v === 'object' ? v : null;
     } catch (e) { return null; }
   }
-  function writeConsent(analytics, marketing) {
+  function writeConsent(analytics, marketing, implied) {
     try {
-      localStorage.setItem(CONSENT_KEY, JSON.stringify({
-        analytics: !!analytics, marketing: !!marketing, v: SETTINGS.CONSENT_VERSION, t: Date.now()
-      }));
+      var rec = { analytics: !!analytics, marketing: !!marketing, v: SETTINGS.CONSENT_VERSION, t: Date.now() };
+      if (implied) rec.implied = true;
+      localStorage.setItem(CONSENT_KEY, JSON.stringify(rec));
     } catch (e) {}
+  }
+  function frenchBrowser() { return /^fr/i.test(navigator.language || ''); }
+  function optedOut() { return navigator.globalPrivacyControl === true || navigator.doNotTrack === '1'; }
+  // What is allowed right now. A saved Decline (both off) is honoured from any version. A current-version choice
+  // is honoured as saved. With no record, or an older acceptance, tracking is on unless this is a French browser.
+  function effectiveConsent(stored) {
+    if (optedOut()) return null;
+    if (stored && !stored.analytics && !stored.marketing) return null;
+    if (stored && stored.v === SETTINGS.CONSENT_VERSION) return stored;
+    if (frenchBrowser()) return null;
+    return { analytics: !!SETTINGS.GA_ID, marketing: true };
   }
 
   window.dataLayer = window.dataLayer || [];
   function gtag() { window.dataLayer.push(arguments); }
   window.gtag = window.gtag || gtag;
 
-  var analyticsOn = false, marketingOn = false, gtmOn = false, metaOn = false, liOn = false, adsOn = false;
+  var analyticsOn = false, marketingOn = false, gtmOn = false, metaOn = false, liOn = false, adsOn = false, clarityOn = false;
 
   // events are only sent once analytics is allowed, so nothing queued before consent is replayed later
+  // Events go to GTM (which forwards them to GA4 and Google Ads) once Marketing is allowed, to gtag when a
+  // direct GA_ID is set, and to Microsoft Clarity as custom events.
   function track(name, params) {
-    if (!SETTINGS.GA_ID || !analyticsOn) return;
-    window.gtag('event', name, params || {});
+    params = params || {};
+    if (SETTINGS.GA_ID && analyticsOn) window.gtag('event', name, params);
+    if (gtmOn) {
+      var o = { event: name };
+      Object.keys(params).forEach(function (k) { o[k] = params[k]; });
+      window.dataLayer.push(o);
+    }
+    if (clarityOn && window.clarity) window.clarity('event', name);
+    var me = SETTINGS.META_EVENTS[name];
+    if (metaOn && window.fbq && me) window.fbq(me[0], me[1]);
+    var li = SETTINGS.LINKEDIN_EVENT_IDS[name];
+    if (liOn && window.lintrk && li) window.lintrk('track', { conversion_id: li });
   }
 
   function loadAnalytics() {
@@ -148,6 +186,16 @@
     });
   }
 
+  function loadClarity() {
+    if (clarityOn || !SETTINGS.CLARITY_ID) return;
+    clarityOn = true;
+    (function (c, l, a, r, i, t, y) {
+      c[a] = c[a] || function () { (c[a].q = c[a].q || []).push(arguments); };
+      t = l.createElement(r); t.async = 1; t.src = 'https://www.clarity.ms/tag/' + i;
+      y = l.getElementsByTagName(r)[0]; y.parentNode.insertBefore(t, y);
+    })(window, doc, 'clarity', 'script', SETTINGS.CLARITY_ID);
+  }
+
   function loadMarketing() {
     if (marketingOn) return;
     marketingOn = true;
@@ -166,15 +214,15 @@
   }
 
   function applyConsent(c) {
-    if (!c) return;
+    if (!c || optedOut()) return;
     if (c.analytics) loadAnalytics();
-    if (c.marketing) { loadMarketing(); loadGTM(); loadMeta(); loadLinkedIn(); loadGoogleAds(); }
+    if (c.marketing) { loadMarketing(); loadGTM(); loadMeta(); loadLinkedIn(); loadClarity(); }
   }
 
   (function initConsentPanel() {
     var panel = doc.getElementById('consent');
     var stored = readConsent();
-    applyConsent(stored);
+    applyConsent(effectiveConsent(stored));
     if (!panel) return;
 
     var cbA = doc.getElementById('consent-analytics');
@@ -184,22 +232,61 @@
     var hasGA = !!SETTINGS.GA_ID;
 
     function show(focus) {
-      var c = readConsent() || {};
+      var c = effectiveConsent(readConsent()) || {};
       cbA.checked = !!c.analytics;
       cbM.checked = !!c.marketing;
+      removeBar();
       panel.hidden = false;
       if (focus) (hasGA ? cbA : cbM).focus();
     }
     function save(analytics, marketing) {
       var before = readConsent() || {};
-      var withdrew = (before.analytics && !analytics) || (before.marketing && !marketing);
+      var withdrew = (before.analytics && !analytics) || (before.marketing && !marketing) ||
+        (analyticsOn && !analytics) || (marketingOn && !marketing);
       writeConsent(analytics, marketing);
       panel.hidden = true;
+      removeBar();
       if (withdrew) { location.reload(); return; }   // stops anything already running on this page
       applyConsent({ analytics: analytics, marketing: marketing });
     }
 
-    if (!stored) show(false);
+    var bar = null, barTimer = null;
+    function removeBar() {
+      clearTimeout(barTimer);
+      if (bar && bar.parentNode) bar.parentNode.removeChild(bar);
+      bar = null;
+    }
+    function showBar() {
+      var css = doc.createElement('style');
+      css.textContent = '.consent-bar{position:fixed;left:16px;bottom:16px;z-index:60;max-width:420px;display:flex;flex-wrap:wrap;align-items:center;gap:0 10px;background:var(--white,#fff);color:var(--ink-2,#333);border:1px solid var(--rule,#ddd);border-radius:6px;padding:4px 6px 4px 12px;font-size:.85rem;line-height:1.35;box-shadow:0 4px 14px rgba(0,0,0,.16)}' +
+        '.consent-bar a{color:inherit;text-decoration:underline}' +
+        '.consent-bar button{background:none;border:0;padding:0 8px;min-height:44px;font:inherit;color:inherit;text-decoration:underline;cursor:pointer}' +
+        '.consent-bar button[data-bar="accept"]{font-weight:600}' +
+        '@media(max-width:700px){.consent-bar{left:8px;right:8px;bottom:84px;max-width:none}}';
+      doc.head.appendChild(css);
+      bar = doc.createElement('div');
+      bar.className = 'consent-bar';
+      bar.setAttribute('role', 'region');
+      bar.setAttribute('aria-label', 'Cookie notice');
+      bar.innerHTML = '<span>We use cookies to measure visits and ads. <a href="/privacy/">Learn more</a></span>' +
+        '<span><button type="button" data-bar="reject">Decline</button><button type="button" data-bar="accept">OK</button></span>';
+      bar.addEventListener('click', function (e) {
+        var b = e.target && e.target.getAttribute && e.target.getAttribute('data-bar');
+        if (b === 'reject') save(false, false);
+        else if (b === 'accept') save(hasGA, true);
+      });
+      doc.body.appendChild(bar);
+      // No click within 8 seconds: remember implied consent so the bar does not come back on every page.
+      if (!frenchBrowser() && !optedOut()) {
+        barTimer = setTimeout(function () {
+          if (!bar || readConsent()) return;
+          writeConsent(hasGA, true, true);
+          removeBar();
+        }, 8000);
+      }
+    }
+
+    if (!stored && !optedOut()) showBar();
 
     panel.addEventListener('click', function (e) {
       var choice = e.target && e.target.getAttribute && e.target.getAttribute('data-consent');
@@ -246,7 +333,7 @@
     var a = e.target.closest && e.target.closest('a[href]');
     if (!a) return;
     var href = a.getAttribute('href');
-    if (href.indexOf('tel:') === 0) track('click_to_call', { link_url: href, page_location: location.pathname });
+    if (href.indexOf('tel:') === 0) track('click_to_call', { link_url: href, page_path: location.pathname });
     else if (href.indexOf('mailto:') === 0) track('click_email', { link_url: href });
     else if (/\.pdf($|\?)/i.test(href)) track('file_download', { file_name: href.split('/').pop() });
   });
@@ -254,14 +341,12 @@
   /* lead event on the thank-you page, only after a real submit */
   if (doc.body.getAttribute('data-page') === 'thank-you') {
     try {
-      var fromSite = doc.referrer && doc.referrer.indexOf(location.hostname) !== -1 && doc.referrer.indexOf('/thank-you') === -1;
-      if (sessionStorage.getItem('wc_lead') === '1' || fromSite) {
+      // fires once per real submit: wc_lead is set only after ActiveCampaign confirms the registration
+      if (sessionStorage.getItem('wc_lead') === '1') {
         sessionStorage.removeItem('wc_lead');
-        track('generate_lead', { form_id: 'activecampaign-6', currency: 'CAD' });
+        track('generate_lead', { form_id: 'activecampaign-12', currency: 'CAD' });
         if (metaOn) window.fbq('track', 'Lead');
-        if (adsOn && SETTINGS.GOOGLE_ADS_CONVERSION) window.gtag('event', 'conversion', { send_to: SETTINGS.GOOGLE_ADS_CONVERSION });
         if (liOn && window.lintrk && SETTINGS.LINKEDIN_CONVERSION_ID) window.lintrk('track', { conversion_id: SETTINGS.LINKEDIN_CONVERSION_ID });
-        if (gtmOn) window.dataLayer.push({ event: 'generate_lead', form_id: 'activecampaign-6', currency: 'CAD' });
       }
     } catch (e) {}
   }
@@ -360,7 +445,6 @@
       f.addEventListener('submit', function () {
         prefill(f);
         acFormFor(f);
-        try { sessionStorage.setItem('wc_lead', '1'); } catch (e) {}
       }, true);
     };
     var existing = acBox.querySelector('form');
@@ -379,6 +463,36 @@
       mo.observe(acBox, { childList: true, subtree: true });
     }
   }
+
+  /* ---------- ActiveCampaign success: redirect to the thank-you page ----------
+     AC calls window._show_thank_you after it accepts the submission. Wrap it so the visitor lands on
+     /thank-you/ (where the Lead / Google Ads / LinkedIn conversions fire) instead of a dead-end inline message. */
+  if (typeof window._show_thank_you === 'function') {
+    var acThanks = window._show_thank_you, redirected = false;
+    window._show_thank_you = function () {
+      try { acThanks.apply(this, arguments); } catch (e) {}
+      if (redirected) return;
+      redirected = true;
+      try { sessionStorage.setItem('wc_lead', '1'); } catch (e) {}
+      track('form_submit', { form_id: 'activecampaign-12', page_path: location.pathname });
+      // short pause so ActiveCampaign site tracking can link this visitor to the new contact first
+      setTimeout(function () { location.assign(SETTINGS.THANK_YOU); }, 900);
+    };
+  }
+
+  /* form engagement and CTA clicks */
+  (function () {
+    var started = false;
+    doc.addEventListener('focusin', function (e) {
+      if (started || !e.target.closest || !e.target.closest('.ac-embed')) return;
+      started = true;
+      track('form_start', { page_path: location.pathname });
+    });
+    doc.addEventListener('click', function (e) {
+      var a = e.target.closest && e.target.closest('a[href^="/register"]');
+      if (a) track('cta_click', { link_text: (a.textContent || '').trim().slice(0, 40), page_path: location.pathname });
+    });
+  })();
 
   /* ---------- registration form: emailed to sales ---------- */
   var form = doc.getElementById('register-form');
