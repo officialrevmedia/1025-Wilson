@@ -360,7 +360,7 @@
   /* ---------- attribution ----------
      Matches the Elite traffic sheet (150K V8): utm_medium is cpc, paid-social, display, qr or email.
      "Original" fields keep the FIRST touch for 90 days; gclid keeps the latest click for Google Ads. */
-  var ATTR_KEYS = ['gclid', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'];
+  var ATTR_KEYS = ['gclid', 'gbraid', 'wbraid', 'utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term'];
   function setCookie(n, v) {
     var d = new Date(); d.setTime(d.getTime() + SETTINGS.COOKIE_DAYS * 864e5);
     doc.cookie = n + '=' + encodeURIComponent(v) + ';expires=' + d.toUTCString() + ';path=/;SameSite=Lax;Secure';
@@ -396,10 +396,16 @@
     setCookie('wc_first_source', labelFor(qs.get('utm_source'), qs.get('utm_medium'), !!qs.get('gclid'), doc.referrer));
     setCookie('wc_first_campaign', qs.get('utm_campaign') || '');
   }
-  /* paid channel: the LATEST paid ad click (90 days) decides which ActiveCampaign form copy the buyer
-     form posts to, so ActiveCampaign records the lead as Paid Search or Paid Social.
-     Form 12 = organic, 30 = Paid Search copy, 32 = Paid Social copy. Broker form 20 is never changed. */
+  /* paid channel: the LATEST paid ad click (90 days) decides which ActiveCampaign form the buyer form posts to,
+     so ActiveCampaign records the lead as Paid Search, Paid Social or (no paid click) the site form.
+     Each AC form has its own origin key ("or").
+     Broker form 20 is never changed. */
   var AC_BUYER_FORM = '12';
+  var AC_FORMS = {
+    '12': { or: '10e1b225-b75d-4e42-a72a-b7848c199fa9', gbraid: true },    // site form
+    '30': { or: 'c637b39c-9815-4437-866a-b80f547a36cc', gbraid: true },    // Paid Search
+    '32': { or: 'f91206c4-fa90-4b39-ac13-531cda9a4cc0', gbraid: true }     // Paid Social
+  };
   var AC_PAID_FORMS = { 'Paid Search': '30', 'Paid Social': '32' };
   (function () {
     var src = (qs.get('utm_source') || '').toLowerCase(), med = (qs.get('utm_medium') || '').toLowerCase();
@@ -411,11 +417,19 @@
     else if (/^(cpc|ppc|paid|paid-search|paid_search|paidsearch|sem)$/.test(med)) ch = 'Paid Search';
     if (ch) setCookie('wc_paid_channel', ch);
   })();
+  var acGbraidNode = null;
   function acFormFor(f) {
-    var fid = f.querySelector('input[name="f"]');
-    if (!fid || fid.value !== AC_BUYER_FORM) return;
-    var id = AC_PAID_FORMS[getCookie('wc_paid_channel')];
-    if (id) fid.value = id;   // "u" stays 12 so AC's thank-you callback still finds #_form_12_
+    var fid = f.querySelector('input[name="f"]'), uid = f.querySelector('input[name="u"]'), org = f.querySelector('input[name="or"]');
+    if (!fid || !uid || !org) return;
+    if (f.dataset.acBuyer !== '1') {
+      if (fid.value !== AC_BUYER_FORM) return;   // not the buyer form
+      f.dataset.acBuyer = '1';
+    }
+    var id = AC_PAID_FORMS[getCookie('wc_paid_channel')] || AC_BUYER_FORM, cfg = AC_FORMS[id];
+    uid.value = id; fid.value = id; org.value = cfg.or;
+    var gb = f.querySelector('input[name="field[81]"]');
+    if (gb && !cfg.gbraid) { acGbraidNode = gb; gb.parentNode.removeChild(gb); }
+    else if (!gb && cfg.gbraid && acGbraidNode) { org.parentNode.insertBefore(acGbraidNode, org.nextSibling); acGbraidNode = null; }
   }
   function attr(k) { return qs.get(k) || getCookie('wc_' + k) || ''; }
   function trafficSource() { return getCookie('wc_first_source') || labelFor(attr('utm_source'), attr('utm_medium'), !!attr('gclid'), doc.referrer); }
@@ -424,6 +438,7 @@
   /* ---------- ActiveCampaign embedded form (form 6) ----------
      The AC script is loaded straight from the page HTML, so the form appears even if this file is cached or blocked.
      This only adds prefill, the loading state and the fallback message. */
+  var AC_TRACKING = { 81: 'gbraid', 82: 'wbraid', 83: 'utm_source', 84: 'utm_medium', 85: 'utm_campaign', 86: 'utm_content', 87: 'utm_term', 88: 'gclid' };
   var acBox = doc.querySelector('.ac-embed');
   if (acBox) {
     var AC_PREFILL = {            // AC hidden-field ID : value. Fields only fill if they exist on the AC form.
@@ -442,6 +457,11 @@
       ATTR_KEYS.forEach(function (k) {
         var el = root.querySelector('input[name="' + k + '"], input[data-name="' + k + '"]');
         if (el && !el.value) el.value = attr(k);
+      });
+      // ActiveCampaign tracking fields (same IDs on forms 12, 30 and 28). Filled from this visit or the 90-day cookie.
+      Object.keys(AC_TRACKING).forEach(function (id) {
+        var el = root.querySelector('input[name="field[' + id + ']"]');
+        if (el && !el.value) el.value = attr(AC_TRACKING[id]);
       });
     };
     var ready = function (f) {
@@ -473,10 +493,16 @@
   /* ---------- ActiveCampaign success: redirect to the thank-you page ----------
      AC calls window._show_thank_you after it accepts the submission. Wrap it so the visitor lands on
      /thank-you/ (where the Lead / Google Ads / LinkedIn conversions fire) instead of a dead-end inline message. */
+  ['_show_error', '_show_field_error', '_show_unsubscribe', '_show_pc_confirmation'].forEach(function (n) {
+    var orig = window[n];
+    if (typeof orig !== 'function') return;
+    window[n] = function () { var a = [].slice.call(arguments); a[0] = AC_BUYER_FORM; return orig.apply(this, a); };
+  });
   if (typeof window._show_thank_you === 'function') {
     var acThanks = window._show_thank_you, redirected = false;
     window._show_thank_you = function () {
-      try { acThanks.apply(this, arguments); } catch (e) {}
+      var a = [].slice.call(arguments); a[0] = AC_BUYER_FORM;   // AC passes the form it posted to (30 or 32); the page form is _form_12_
+      try { acThanks.apply(this, a); } catch (e) {}
       if (redirected) return;
       redirected = true;
       try { sessionStorage.setItem('wc_lead', '1'); } catch (e) {}
